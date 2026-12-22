@@ -27,3 +27,4 @@ runtime/
 *.Rproj
 .Rproj.user/
 script_to_zip.R
+.Rhistory
