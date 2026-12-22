@@ -25,3 +25,4 @@ runtime/
 *.rds
 *.zip
 *.Rproj
+.Rproj.user/
