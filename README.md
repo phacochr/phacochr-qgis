@@ -21,7 +21,7 @@ for building-level geocoding.
 
 ## Licence
 
-Code sous [GPL-3 ou ultérieure](LICENSE).
+Code licensed under [GPL-3 or later](https://github.com/phacochr/phacochr-qgis/blob/main/LICENSE).
 
 ## Authors
 
