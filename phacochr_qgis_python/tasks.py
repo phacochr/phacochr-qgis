@@ -2,7 +2,7 @@ from .i18n import tr
 import csv, json, shutil, tempfile, urllib.request, zipfile, re
 from collections import Counter
 from pathlib import Path
-from qgis.PyQt.QtCore import QThread, pyqtSignal
+from qgis.PyQt.QtCore import QCoreApplication, QThread, pyqtSignal
 from .phaco_geocode import phaco_geocode, OUT, STREET, ADMIN_PATH
 from .summary import Summary, COLUMNS
 from .rds import read_frame
@@ -20,7 +20,7 @@ def ready(home):
     except Exception:return False
 
 def download(home, status, cancelled):
-    """Retain the complete official archive contents, not only geocoding files."""
+    """Retain the official RDS files only, including spatial reference data."""
     from pathlib import PurePosixPath
     import stat, filecmp
     home=Path(home); home.mkdir(parents=True,exist_ok=True)
@@ -44,6 +44,7 @@ def download(home, status, cancelled):
                     if not p.parts or p.parts[0] not in ('BeST','STATBEL','IBSA','OBSS','CHARLEROI'):
                         raise ValueError(tr('Dossier inattendu dans l’archive officielle : ')+name)
                     if cancelled():raise RuntimeError(tr('Installation annulée'))
+                    if not info.is_dir() and p.suffix.lower()!='.rds':continue
                     dest=root.joinpath(*p.parts)
                     if info.is_dir():dest.mkdir(parents=True,exist_ok=True);continue
                     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -51,12 +52,12 @@ def download(home, status, cancelled):
                     with z.open(info) as src,dest.open('wb') as dst:shutil.copyfileobj(src,dst)
             zpath.unlink()
         if not ready(root) or not complete(root):raise RuntimeError(tr('Référentiel officiel incomplet ou format modifié'))
-        # Download and validate before replacing original files; leave project caches/results intact.
+        # Download and validate before replacing original files; leave existing user files intact.
         for file in root.rglob('*'):
             if file.is_file():
                 dest=home/file.relative_to(root)
                 dest.parent.mkdir(parents=True,exist_ok=True)
-                # Preserve the source timestamp (and the corresponding GeoPackage)
+                # Preserve the source timestamp
                 # when the official file has not changed.
                 if not dest.is_file() or not filecmp.cmp(file,dest,shallow=False):
                     file.replace(dest)
@@ -154,6 +155,57 @@ def do_geocode(home,work,cfg,status,cancelled):
         shutil.rmtree(dest)
         raise
 
+def _copy_to_memory(source,cancelled):
+    """Materialize a worker-local layer without retaining its CSV source."""
+    from qgis.core import QgsFeature,QgsMemoryProviderUtils
+    target=QgsMemoryProviderUtils.createMemoryLayer(source.name(),source.fields(),source.wkbType(),source.crs(),False)
+    if not target or not target.isValid():raise RuntimeError(tr('Impossible de créer la couche'))
+    provider=target.dataProvider()
+    if target.isSpatial():provider.createSpatialIndex()
+    batch=[]
+    def flush():
+        if not batch:return
+        if cancelled():raise RuntimeError(tr('Annulé'))
+        if not provider.addFeatures(batch)[0]:
+            raise RuntimeError(tr('Impossible d’ajouter les entités à la couche temporaire'))
+        batch.clear()
+    count=0
+    for original in source.getFeatures():
+        if cancelled():raise RuntimeError(tr('Annulé'))
+        feature=QgsFeature(target.fields())
+        feature.setAttributes(original.attributes())
+        if original.hasGeometry():feature.setGeometry(original.geometry())
+        batch.append(feature);count+=1
+        if len(batch)>=4096:flush()
+    flush()
+    if target.featureCount()!=count:raise RuntimeError(tr('Couche temporaire incomplète'))
+    target.updateExtents()
+    return target
+
+def result_layers(path,cancelled):
+    """Preserve the previous CSV layer field typing and point filtering."""
+    from qgis.core import QgsVectorLayer
+    from qgis.PyQt.QtCore import QUrl,QUrlQuery
+    def load(name,options):
+        url=QUrl.fromLocalFile(str(path))
+        q=QUrlQuery()
+        for k,v in options:q.addQueryItem(k,v)
+        url.setQuery(q)
+        return QgsVectorLayer(url.toString(),tr(name),"delimitedtext")
+    common=[("type","csv"),("encoding","UTF-8"),("watchFile","no")]
+    full=load('Résultats complets',common+[("geomType","none"),("detectTypes","no")])
+    if not full.isValid():raise RuntimeError(tr('Impossible de charger la table : ')+str(path))
+    table=_copy_to_memory(full,cancelled);full=None
+    points=load('Adresses géocodées',common+[("xField","x_31370"),("yField","y_31370"),("crs","EPSG:31370"),("detectTypes","yes")])
+    if points.isValid():
+        if not points.setSubsetString('"x_31370" IS NOT NULL AND "y_31370" IS NOT NULL'):
+            raise RuntimeError(tr('Impossible de filtrer les points géocodés'))
+        point_layer=_copy_to_memory(points,cancelled)
+        points=None
+        return [point_layer,table]
+    points=None
+    return [table]
+
 class Worker(QThread):
     status=pyqtSignal(str)
     success=pyqtSignal()
@@ -166,17 +218,36 @@ class Worker(QThread):
                 if self.cfg.get('force_download') or not (ready(self.home) and complete(self.home)):
                     download(self.home,self.status.emit,self.isInterruptionRequested)
             elif self.op=='import':do_import(self.work,self.cfg,self.isInterruptionRequested)
-            elif self.op=='geocode':do_geocode(self.home,self.work,self.cfg,self.status.emit,self.isInterruptionRequested)
+            elif self.op=='geocode':
+                # The CSV is a transient interchange file in the dialog's
+                # temporary directory, never a permanent result.
+                output=Path(self.cfg['output'])
+                if output.parent.resolve()!=Path(self.work).resolve() or output.exists():
+                    raise RuntimeError(tr('Impossible de créer la couche'))
+                try:
+                    do_geocode(self.home,self.work,self.cfg,self.status.emit,self.isInterruptionRequested)
+                    self.status.emit(tr('Création des couches temporaires…'))
+                    layers=result_layers(output/'resultats.csv',self.isInterruptionRequested)
+                finally:
+                    if output.is_dir():shutil.rmtree(output)
+                if self.isInterruptionRequested():raise RuntimeError(tr('Annulé'))
+                self.layers=[]
+                for layer in layers:
+                    layer.moveToThread(QCoreApplication.instance().thread())
+                    self.layers.append(layer)
             elif self.op=='reference':
-                self.layer_paths=[]
+                self.layers=[]
                 datasets=self.cfg['datasets']
                 for i,k in enumerate(datasets,1):
                     if self.isInterruptionRequested():raise RuntimeError(tr('Annulé'))
                     key=canonical(k)
                     prefix=tr('Référentiel {0}/{1} — ').format(i, len(datasets))
                     self.status.emit(prefix+key)
-                    path=prepare_layer(self.home,key,lambda msg:self.status.emit(prefix+msg),self.isInterruptionRequested)
-                    self.layer_paths.append((key,str(path)))
+                    layer=prepare_layer(self.home,key,lambda msg:self.status.emit(prefix+msg),self.isInterruptionRequested)
+                    # Layer/provider were constructed in this worker; transfer to GUI.
+                    layer.moveToThread(QCoreApplication.instance().thread())
+                    self.layers.append(layer)
+                if self.isInterruptionRequested():raise RuntimeError(tr('Annulé'))
             self.success.emit()
         except Exception as e:
             import traceback

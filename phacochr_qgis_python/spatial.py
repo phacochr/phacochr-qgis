@@ -2,16 +2,13 @@
 
 The catalog and filters follow phaco_data.R from PhacochR 1.0.2
 (Joël Gires, Hugo Perilleux, GPL-3-or-later). RDS originals are retained;
-persistent, indexed GeoPackages are built on demand and reused.
+requested layers are constructed in memory without persistent copies.
 """
 from .i18n import tr
 from pathlib import Path
-import hashlib
 import datetime
 import math
-import os
 import struct
-import uuid
 import numpy as np
 from .rds import read_frame
 
@@ -39,13 +36,10 @@ _add('conv_postal_communes2024','Table — Conversion codes postaux / communes 2
 _add('rues','Table — Rues BeST','BeST/PREPROCESSED/belgium_street_abv_PREPROCESSED.rds',spatial=False)
 _add('adresses','Table — Adresses BeST (ensemble national, volumineux)','BeST/PREPROCESSED/data_arrond_PREPROCESSED_*.rds',spatial=False)
 ALIASES={'sec':'sec2024','sec_bxl':'sec_bxl2024','communes':'communes2024','communes_bxl':'communes_bxl2024','quartiers':'quartiers2024','couronnes':'couronnes2024'}
-# Additional official files installed by phaco_setup_data (not phaco_data choices).
+# Additional original RDS files installed by phaco_setup_data.
 EXTRAS=['STATBEL/secteurs_statistiques/table_secteurs_prov_commune_quartier.rds',
         'STATBEL/prenoms/TA_POP_2018_F.rds','STATBEL/prenoms/TA_POP_2018_M.rds',
-        'IBSA/MQ_Communes_Quartiers_Secteurs.xlsx','IBSA/conversion_secteur_quartier_2025.csv',
-        'CHARLEROI/Rues-Nouveaux-noms_2024-01-17.rds','CHARLEROI/Rues-Nouveaux-noms_2024-01-17.xlsx',
-        'CHARLEROI/prenoms/Lien.txt','CHARLEROI/prenoms/TA_POP_2018_F.xlsx','CHARLEROI/prenoms/TA_POP_2018_M.xlsx',
-        'BeST/openaddress/log.csv']
+        'CHARLEROI/Rues-Nouveaux-noms_2024-01-17.rds']
 
 def catalog_label(key):
     """Localized display name, independent of the persistent dataset key."""
@@ -91,132 +85,110 @@ def _wkb(g,multi):
     else:raise ValueError(tr('Type de géométrie RDS non pris en charge : ')+str(cls))
     return struct.pack('<BII',1,6,len(polygons))+b''.join(_wkb_polygon(p) for p in polygons)
 
-def _field_type(ogr,values):
+def _field_type(values):
+    from qgis.PyQt.QtCore import QVariant
     cls=_classes(values)
-    if 'Date' in cls:return ogr.OFTDate
+    if 'Date' in cls:return QVariant.Date
     if isinstance(values,np.ndarray):
-        if values.dtype.kind in 'iu':
-            return ogr.OFTInteger
-        if values.dtype.kind=='f':return ogr.OFTReal
-    if isinstance(values,list) and all(v is None or isinstance(v,str) for v in values):return ogr.OFTString
+        if values.dtype.kind in 'iu':return QVariant.Int
+        if values.dtype.kind=='f':return QVariant.Double
+    if isinstance(values,list) and all(v is None or isinstance(v,str) for v in values):return QVariant.String
     raise ValueError(tr('Type de champ RDS non pris en charge : ')+str(cls))
 
-def _set_field(feature,index,value,kind,ogr):
-    if value is None:return
-    if isinstance(value,(float,np.floating)) and math.isnan(float(value)):return
-    if kind==ogr.OFTInteger:
+def _field_value(value,kind,QVariant,QDate):
+    if value is None:return None
+    if isinstance(value,(float,np.floating)) and math.isnan(float(value)):return None
+    if kind==QVariant.Int:
         n=int(value)
-        if n!=-2147483648:feature.SetField(index,n)
-    elif kind==ogr.OFTReal:feature.SetField(index,float(value))
-    elif kind==ogr.OFTDate:
+        return None if n==-2147483648 else n
+    if kind==QVariant.Double:return float(value)
+    if kind==QVariant.Date:
         date=datetime.date(1970,1,1)+datetime.timedelta(days=int(value))
-        feature.SetField(index,date.year,date.month,date.day,0,0,0,0)
-    else:feature.SetField(index,str(value))
-
-def layer_path(home,key,paths=None):
-    """Stable filename tied to the exact installed source versions."""
-    key=canonical(key)
-    digest=hashlib.sha256()
-    for p in (sources(home,key) if paths is None else paths):
-        st=p.stat();digest.update(f'{p.name}:{st.st_size}:{st.st_mtime_ns}'.encode())
-    return Path(home)/'qgis_layers'/f'{key}-{digest.hexdigest()[:12]}.gpkg'
-
-def is_cached(home,key):
-    """Check for a GeoPackage for the current source version without writing."""
-    try:
-        target=layer_path(home,key)
-        return target.is_file() and target.stat().st_size>0
-    except (OSError,ValueError):return False
+        return QDate(date.year,date.month,date.day)
+    return str(value)
 
 def prepare_layer(home,key,status=lambda s:None,cancelled=lambda:False):
-    """Build or reuse a stable GeoPackage for a requested dataset."""
-    from osgeo import ogr,osr
-    key=canonical(key);label,_,bxl,spatial=CATALOG[key]
+    """Build a temporary memory layer from original RDS files.
+
+    Create and use the layer in the calling thread. The caller must transfer
+    ownership to the GUI thread before adding it to a QGIS project.
+    """
+    from qgis.core import (QgsCoordinateReferenceSystem,QgsFeature,QgsField,
+        QgsFields,QgsGeometry,QgsMemoryProviderUtils,QgsWkbTypes)
+    from qgis.PyQt.QtCore import QVariant,QDate
+    key=canonical(key);_,_,bxl,spatial=CATALOG[key]
     label=catalog_label(key)
     paths=sources(home,key)
-    target=layer_path(home,key,paths)
-    if target.is_file():
-        ds=ogr.Open(str(target),0)
-        if ds and ds.GetLayerByName(key):
-            ds=None;return target
-        ds=None
-    target.parent.mkdir(parents=True,exist_ok=True)
-    temporary=target.with_name('.'+target.stem+'-'+uuid.uuid4().hex+'.gpkg')
-    ds=None;layer=None
-    try:
-        gdal_driver=ogr.GetDriverByName('GPKG')
-        ds=gdal_driver.CreateDataSource(str(temporary))
-        if ds is None:raise RuntimeError(tr('Impossible de créer le GeoPackage'))
-        count=0;names=None;kinds=None;multi=False
-        for path in paths:
+    layer=None;provider=None;names=None;kinds=None;multi=False;count=0
+    batch=[]
+    def flush():
+        if not batch:return
+        if cancelled():raise RuntimeError(tr('Annulé'))
+        ok,_=provider.addFeatures(batch)
+        if not ok:raise RuntimeError(tr('Impossible d’ajouter les entités à la couche temporaire'))
+        batch.clear()
+    for path in paths:
+        if cancelled():raise RuntimeError(tr('Annulé'))
+        status(tr('Lecture : ')+path.name)
+        frame=read_frame(path,metadata=True)
+        geomcol=_attrs(frame).get('sf_column',[None])[0] if spatial else None
+        if spatial and geomcol not in frame:raise ValueError(tr('Objet sf attendu : ')+path.name)
+        cur_names=[n for n in frame if n!=geomcol]
+        cur_kinds=[_field_type(frame[n]) for n in cur_names]
+        if layer is None:
+            names,kinds=cur_names,cur_kinds
+            fields=QgsFields()
+            for name,kind in zip(names,kinds):
+                if not fields.append(QgsField(name,kind)):
+                    raise RuntimeError(tr('Champ non créé : ')+name)
+            crs=QgsCoordinateReferenceSystem()
+            geomtype=QgsWkbTypes.NoGeometry
+            if spatial:
+                g=frame[geomcol]
+                if not crs.createFromWkt(_attrs(g).get('crs',{})['wkt'][0]):
+                    raise ValueError(tr('SCR RDS invalide'))
+                multi=any('MULTIPOLYGON' in _classes(v) for v in g)
+                geomtype=QgsWkbTypes.MultiPolygon if multi else QgsWkbTypes.Polygon
+            layer=QgsMemoryProviderUtils.createMemoryLayer(label,fields,geomtype,crs,False)
+            if layer is None or not layer.isValid():raise RuntimeError(tr('Impossible de créer la couche'))
+            provider=layer.dataProvider()
+            if spatial:provider.createSpatialIndex()
+        elif cur_names!=names or cur_kinds!=kinds:raise ValueError(tr('Schémas RDS différents'))
+        columns=[frame[n] for n in names]
+        for i in range(len(next(iter(frame.values())))):
             if cancelled():raise RuntimeError(tr('Annulé'))
-            status(tr('Lecture : ')+path.name)
-            frame=read_frame(path,metadata=True)
-            geomcol=_attrs(frame).get('sf_column',[None])[0] if spatial else None
-            if spatial and geomcol not in frame:raise ValueError(tr('Objet sf attendu : ')+path.name)
-            cur_names=[n for n in frame if n!=geomcol]
-            cur_kinds=[_field_type(ogr,frame[n]) for n in cur_names]
-            if layer is None:
-                names,kinds=cur_names,cur_kinds
-                crs=None;geomtype=ogr.wkbNone
-                if spatial:
-                    g=frame[geomcol]
-                    crsobj=_attrs(g).get('crs',{})
-                    crs=osr.SpatialReference()
-                    if crs.ImportFromWkt(crsobj['wkt'][0])!=0:raise ValueError(tr('SCR RDS invalide'))
-                    crs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-                    multi=any('MULTIPOLYGON' in _classes(v) for v in g)
-                    geomtype=ogr.wkbMultiPolygon if multi else ogr.wkbPolygon
-                fid='_phaco_fid'
-                while fid in names:fid+='_' 
-                layer=ds.CreateLayer(key,srs=crs,geom_type=geomtype,options=['FID='+fid]+(['GEOMETRY_NAME='+geomcol,'SPATIAL_INDEX=YES'] if spatial else []))
-                if layer is None:raise RuntimeError(tr('Impossible de créer la couche'))
-                for name,kind in zip(names,kinds):
-                    if layer.CreateField(ogr.FieldDefn(name,kind))!=0:raise RuntimeError(tr('Champ non créé : ')+name)
-                if layer.StartTransaction()!=0:raise RuntimeError(tr('Transaction non démarrée'))
-            elif cur_names!=names or cur_kinds!=kinds:raise ValueError(tr('Schémas RDS différents'))
-            # Keep original coordinates, rings, attributes, and source row order.
-            for i in range(len(next(iter(frame.values())))):
-                if cancelled():raise RuntimeError(tr('Annulé'))
-                if bxl:
-                    try:
-                        if int(frame['cd_rgn_refnis'][i])!=4000:continue
-                    except (ValueError,TypeError):continue
-                feat=ogr.Feature(layer.GetLayerDefn())
-                for j,(n,k) in enumerate(zip(names,kinds)):_set_field(feat,j,frame[n][i],k,ogr)
-                if spatial:
-                    g=ogr.CreateGeometryFromWkb(_wkb(frame[geomcol][i],multi))
-                    if g is None:raise ValueError(tr('Géométrie WKB invalide'))
-                    feat.SetGeometry(g)
-                if layer.CreateFeature(feat)!=0:raise RuntimeError(tr('Écriture GeoPackage échouée'))
-                feat=None;count+=1
-                if count%1000==0:status(tr('{0} : {1:,} entités').format(label, count))
-        if layer.CommitTransaction()!=0:raise RuntimeError(tr('Écriture GeoPackage non validée'))
-        layer=None;ds=None
-        ds=ogr.Open(str(temporary),0)
-        if ds is None or ds.GetLayerByName(key).GetFeatureCount()!=count:raise RuntimeError(tr('GeoPackage incomplet'))
-        ds=None;temporary.replace(target)
-        return target
-    except Exception:
-        layer=None;ds=None
-        for suffix in ('','-wal','-shm','-journal'):
-            try:Path(str(temporary)+suffix).unlink()
-            except FileNotFoundError:pass
-        raise
+            if bxl:
+                try:
+                    if int(frame['cd_rgn_refnis'][i])!=4000:continue
+                except (ValueError,TypeError):continue
+            feat=QgsFeature(fields)
+            feat.setAttributes([_field_value(col[i],k,QVariant,QDate) for col,k in zip(columns,kinds)])
+            if spatial:
+                geom=QgsGeometry()
+                # fromWkb is a mutating operation; it returns no value in PyQGIS.
+                geom.fromWkb(_wkb(frame[geomcol][i],multi))
+                if geom.isNull():raise ValueError(tr('Géométrie WKB invalide'))
+                feat.setGeometry(geom)
+            batch.append(feat);count+=1
+            if len(batch)>=4096:flush()
+            if count%1000==0:status(tr('{0} : {1:,} entités').format(label,count))
+        flush()
+        del columns,frame
+    if layer is None or layer.featureCount()!=count:raise RuntimeError(tr('Couche temporaire incomplète'))
+    if cancelled():raise RuntimeError(tr('Annulé'))
+    layer.updateExtents()
+    return layer
 
 def phaco_data(data,path_data=None,add_to_project=False):
-    """QGIS equivalent to R phaco_data(): return a QgsVectorLayer.
+    """QGIS equivalent to R phaco_data(): return a temporary QgsVectorLayer.
 
     Call from the QGIS Python console, e.g.
     phaco_data('sec2024', add_to_project=True).
     """
-    from qgis.core import QgsVectorLayer,QgsProject
+    from qgis.core import QgsProject
     from qgis.PyQt.QtCore import QSettings,QStandardPaths
     if path_data is None:
         path_data=QSettings().value('PhacochR_QGIS_Python/home',str(Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))/'phacochr-python'))
-    key=canonical(data)
-    path=prepare_layer(path_data,key)
-    layer=QgsVectorLayer(str(path)+'|layername='+key,catalog_label(key),'ogr')
-    if not layer.isValid():raise RuntimeError(tr('Impossible de charger ')+key)
+    layer=prepare_layer(path_data,data)
     if add_to_project:QgsProject.instance().addMapLayer(layer)
     return layer

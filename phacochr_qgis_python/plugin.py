@@ -9,7 +9,7 @@ from pathlib import Path
 from datetime import datetime
 from uuid import uuid4
 
-from qgis.PyQt.QtCore import QSettings, QStandardPaths, QUrl, QUrlQuery, Qt, QTimer
+from qgis.PyQt.QtCore import QSettings, QStandardPaths, Qt, QTimer
 from qgis.PyQt.QtGui import QIcon, QPixmap
 from qgis.PyQt.QtWidgets import (
     QAction, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
@@ -17,10 +17,10 @@ from qgis.PyQt.QtWidgets import (
     QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QTableWidget,
     QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
-from qgis.core import QgsApplication, QgsMapLayerProxyModel, QgsProject, QgsVectorLayer, QgsVariantUtils
+from qgis.core import QgsApplication, QgsMapLayerProxyModel, QgsProject, QgsVariantUtils
 from qgis.gui import QgsMapLayerComboBox
 from .tasks import Worker, ready
-from .spatial import CATALOG, complete, is_cached, catalog_label
+from .spatial import CATALOG, complete, catalog_label
 
 HERE = Path(__file__).parent
 KEY = "PhacochR_QGIS_Python/"
@@ -224,7 +224,7 @@ class Dialog(QDialog):
         self.outer.addLayout(top)
         self.setup_panel = QGroupBox(tr('Première installation'))
         setup_lay = QVBoxLayout(self.setup_panel)
-        setup_lay.addWidget(note(tr('Télécharge les données nécessaires (environ 153 Mio installés). Le géocodage et toutes les données seront accessibles hors ligne.')))
+        setup_lay.addWidget(note(tr('Télécharge les données nécessaires (environ 150 Mo installés). Le géocodage et toutes les données seront accessibles hors ligne.')))
         setup_lay.addWidget(QLabel(tr('Dossier d’installation de PhacochR')))
         location_row = QHBoxLayout()
         self.location = QLineEdit(str(self.home))
@@ -307,7 +307,7 @@ class Dialog(QDialog):
             path=Path(self.location.text()).expanduser()
             while not path.exists() and path!=path.parent:path=path.parent
             free=shutil.disk_usage(path).free
-            self.space_label.setText(tr('Espace disponible : {0:.0f} Mio. Prévoir environ 300 Mio libres pour le téléchargement et l’extraction. Les GeoPackages ne sont créés qu’à la demande.').format(free/1024**2))
+            self.space_label.setText(tr('Espace disponible : {0:.0f} Mio. Prévoir environ 300 Mio libres pour le téléchargement et l’extraction. Les couches de référence sont temporaires.').format(free/1024**2))
         except OSError:
             self.space_label.setText(tr('Dossier inaccessible'))
 
@@ -560,7 +560,7 @@ class Dialog(QDialog):
         self.summary_detail.hide()
         self.summary_detail.toggled.connect(self.toggle_summary_detail)
         summary_layout.addWidget(self.summary_detail)
-        summary_layout.addWidget(note(tr('Les points et la table complète seront ajoutés au projet QGIS. Les fichiers de résultat sont stockés localement. Enregistrez ou exportez vos couches avec QGIS.')))
+        summary_layout.addWidget(note(tr('Les résultats sont des couches temporaires. Enregistrez-les dans QGIS pour les conserver après la fermeture du projet.')))
 
     def toggle_summary_detail(self, detailed):
         self.summary_compact.setVisible(not detailed)
@@ -687,7 +687,7 @@ class Dialog(QDialog):
                        approx_num_max=self.approx.value(), mid_street=self.mid.isChecked(),
                        corrections_REGEX=self.regex.isChecked(),
                        special_char_insensitive=self.special.isChecked(), lang_encoded=langs, anonymous=self.anonymous.isChecked())
-        root = Path(str(self.settings.value(KEY+"results", str(self.home/"results"))))
+        root = self.work
         self.pending_output = root / (datetime.now().strftime("%Y%m%d-%H%M%S")+"-"+uuid4().hex[:8])
         self.clear_summary()
         self.run("geocode", {"fields":fields,"options":options,"output":str(self.pending_output)})
@@ -775,30 +775,17 @@ class Dialog(QDialog):
         if self.op=="setup":self.maybe_import_example()
 
     def add_results(self):
-        folder = self.pending_output
-        url = QUrl.fromLocalFile(str(folder/"resultats.csv"))
-        query = QUrlQuery()
-        for k,v in [("type","csv"),("geomType","none"),("detectTypes","no"),("encoding","UTF-8"),("watchFile","no")]:
-            query.addQueryItem(k,v)
-        url.setQuery(query)
-        full = QgsVectorLayer(url.toString(), tr('Résultats complets'), "delimitedtext")
-        if not full.isValid():
-            raise RuntimeError(tr('Impossible de charger la table : ')+str(folder))
-        pointurl=QUrl.fromLocalFile(str(folder/"resultats.csv"))
-        q=QUrlQuery()
-        for k,v in [("type","csv"),("xField","x_31370"),("yField","y_31370"),("crs","EPSG:31370"),("detectTypes","yes"),("encoding","UTF-8"),("watchFile","no")]:q.addQueryItem(k,v)
-        pointurl.setQuery(q)
-        points=QgsVectorLayer(pointurl.toString(),tr('Adresses géocodées'),"delimitedtext")
-        if not points.isValid():points=None
-        elif not points.setSubsetString('"x_31370" IS NOT NULL AND "y_31370" IS NOT NULL'):
-            raise RuntimeError(tr('Impossible de filtrer les points géocodés'))
-        project = QgsProject.instance()
-        group = project.layerTreeRoot().addGroup((tr('PhacochR — Exemple snacks — ') if self.loaded_example else "PhacochR — ")+folder.name)
-        for layer in [points, full]:
-            if layer:
-                project.addMapLayer(layer, False)
-                group.addLayer(layer)
-        self.log.appendPlainText(tr('Résultats : ')+str(folder))
+        layers=self.process.layers
+        project=QgsProject.instance()
+        title=(tr('PhacochR — Exemple snacks — ') if self.loaded_example else "PhacochR — ")+self.pending_output.name
+        group=project.layerTreeRoot().addGroup(title)
+        points=None
+        for layer in layers:
+            if not layer.isValid():raise RuntimeError(tr('Couche illisible : ')+layer.name())
+            project.addMapLayer(layer,False)
+            group.addLayer(layer)
+            if layer.isSpatial():points=layer
+        self.log.appendPlainText(tr('Résultats temporaires ajoutés au projet QGIS. Enregistrez-les pour les conserver.'))
         if points:
             self.iface.setActiveLayer(points)
             self.iface.zoomToActiveLayer()
@@ -1025,7 +1012,7 @@ class ReferenceDialog(QDialog):
             self.refs_list.addItem(item)
         self.refs_list.itemSelectionChanged.connect(self.refresh)
         layout.addWidget(self.refs_list,1)
-        layout.addWidget(note(tr('Le premier chargement convertit uniquement les jeux sélectionnés en GeoPackage local. Les chargements suivants réutilisent ces fichiers, sans téléchargement.')))
+        layout.addWidget(note(tr('Les couches sont chargées en mémoire à partir des RDS, sans copie sur le disque. Enregistrez-les dans QGIS pour les conserver.')))
         self.refs_load=button(tr('Charger la sélection dans QGIS'),self.load_references)
         self.refs_load.setMinimumHeight(36)
         layout.addWidget(self.refs_load)
@@ -1071,8 +1058,7 @@ class ReferenceDialog(QDialog):
         for i in range(self.refs_list.count()):
             item=self.refs_list.item(i)
             key=item.data(Qt.UserRole)
-            cached=installed and is_cached(self.home,key)
-            state=tr('GeoPackage déjà disponible') if cached else tr('GeoPackage créé au premier chargement')
+            state=tr('Couche temporaire en mémoire')
             item.setToolTip(f'phaco_data("{key}") — {state}')
 
     def load_references(self):
@@ -1082,8 +1068,8 @@ class ReferenceDialog(QDialog):
         if not complete(self.home):
             QMessageBox.warning(self,"PhacochR",tr('Terminez d’abord l’installation des référentiels.'))
             return
-        if 'adresses' in datasets and not is_cached(self.home,'adresses'):
-            if QMessageBox.question(self,tr('Adresses BeST'),tr('Le premier chargement de la table nationale crée un GeoPackage d’environ 218 Mio. Continuer ?'))!=QMessageBox.Yes:return
+        if 'adresses' in datasets:
+            if QMessageBox.question(self,tr('Adresses BeST'),tr('La table nationale BeST peut nécessiter beaucoup de mémoire vive. Continuer ?'))!=QMessageBox.Yes:return
         self.process=Worker("reference",self.home,None,{"datasets":datasets},self)
         self.process.status.connect(self.record_status)
         self.process.success.connect(self.completed)
@@ -1099,11 +1085,9 @@ class ReferenceDialog(QDialog):
 
     def completed(self):
         try:
-            layers=[]
-            for key,path in self.process.layer_paths:
-                layer=QgsVectorLayer(path+"|layername="+key,catalog_label(key),"ogr")
-                if not layer.isValid():raise RuntimeError(tr('Couche illisible : ')+key)
-                layers.append(layer)
+            layers=self.process.layers
+            for layer in layers:
+                if not layer.isValid():raise RuntimeError(tr('Couche illisible : ')+layer.name())
             project=QgsProject.instance()
             group=project.layerTreeRoot().findGroup(tr('Référentiels PhacochR'))
             if group is None:group=project.layerTreeRoot().addGroup(tr('Référentiels PhacochR'))
