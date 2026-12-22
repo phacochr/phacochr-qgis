@@ -26,3 +26,4 @@ runtime/
 *.zip
 *.Rproj
 .Rproj.user/
+script_to_zip.R
