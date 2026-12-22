@@ -1,0 +1,9 @@
+fichiers <- list.files("phacochr_qgis_python",
+                       recursive = TRUE,
+                       full.names = TRUE)
+
+# Exclure les fichiers inutiles à l'installation
+fichiers <- fichiers[!grepl("\\.ts$|__pycache__|\\.pyc$", fichiers)]
+
+# Créer le ZIP
+zip::zip("../phacochr-qgis-1.0.zip", fichiers)
