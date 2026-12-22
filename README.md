@@ -10,9 +10,9 @@ for building-level geocoding.
 
 ## Installation
 
-- [Download the .ZIP](https://github.com/phacochr/phacochr-qgis/archive/refs/tags/v1.0.zip)
+- [Download the .ZIP](https://github.com/phacochr/phacochr-qgis/releases/download/v1.0/phacochr-qgis-1.0.zip)
 - In QGIS, select Plugins > Manage and Install Plugins > Install from ZIP.
-- Download the reference data (~150 Mo) when first launching PhacochR.
+- Download the reference data (~150 MB) when first launching PhacochR.
 
 
 ## Documentation
