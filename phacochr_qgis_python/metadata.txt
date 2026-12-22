@@ -1,0 +1,17 @@
+[general]
+name=PhacochR
+description=Offline geocoder for Belgian addresses.
+about=PhacochR is a geocoder for Belgium available as a QGIS plugin. From an address database, it produces information needed for spatial analysis: X-Y coordinates as well as other useful information, such as statistical sectors and Neighbourhood Monitoring areas in Brussels. It is designed for building-level geocoding. Reference data must be downloaded once; geocoding then runs offline.
+version=1.0
+qgisMinimumVersion=3.40
+qgisMaximumVersion=3.99
+author=PhacochR (Joël Gires, Hugo Perilleux)
+email=hugo.perilleux@ulb.be
+category=Vector
+experimental=True
+deprecated=False
+tags=geocoding,address,Belgium,BeST,Statbel,offline,geocodage
+icon=logo.png
+homepage=https://github.com/phacochr/phacochr-qgis#readme
+repository=https://github.com/phacochr/phacochr-qgis
+tracker=https://github.com/phacochr/phacochr-qgis/issues
