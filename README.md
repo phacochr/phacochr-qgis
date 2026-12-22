@@ -6,9 +6,9 @@ PhacochR is a geocoder for Belgium available as a QGIS plugin. From an address d
 
 ## Installation
 
-- Download the installable ZIP file from the [Releases page](https://github.com/phacochr/phacochr-qgis/releases), not the automatically generated source archive.
+- [Download the installable ZIP file](https://github.com/phacochr/phacochr-qgis/releases/download/v1.0/phacochr-qgis-1.0.zip).
 - In QGIS, select **Plugins > Manage and Install Plugins > Install from ZIP**.
-- When first launching PhacochR, choose a folder and download the reference data (about 153 MiB).
+- When first launching PhacochR, choose a folder and download the reference data (about 153 MB).
 
 Requires QGIS 3.40 or later (QGIS 3.x). No additional software installation is required with standard QGIS installations.
 
