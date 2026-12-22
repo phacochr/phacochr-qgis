@@ -24,3 +24,4 @@ runtime/
 *.gpkg-shm
 *.rds
 *.zip
+*.Rproj
